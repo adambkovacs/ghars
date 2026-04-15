@@ -67,13 +67,7 @@ async function findRepoByFullName(
     .withIndex("by_fullName", (q) => q.eq("fullName", fullName))
     .unique();
 
-  if (exact) {
-    return exact;
-  }
-
-  const normalized = fullName.toLowerCase();
-  const allRepos = await ctx.db.query("repoCatalog").collect();
-  return allRepos.find((repo) => repo.fullName.toLowerCase() === normalized) ?? null;
+  return exact;
 }
 
 function serializeRepoCatalog(repo: {
@@ -141,32 +135,25 @@ export const listUserRepoStates = query({
       .withIndex("by_authUserId", (q) => q.eq("authUserId", args.authUserId))
       .collect();
 
-    const repoIds = [...new Set(states.map((state) => state.repoId))];
-    const repos = await Promise.all(repoIds.map((repoId) => ctx.db.get(repoId)));
-    const fullNameByRepoId = new Map(
-      repos
-        .filter((repo): repo is NonNullable<typeof repo> => Boolean(repo))
-        .map((repo) => [repo._id, repo.fullName])
-    );
-
-    return states.flatMap((state) => {
-      const repoFullName = fullNameByRepoId.get(state.repoId);
+    const results = [];
+    for (const state of states) {
+      let repoFullName = state.repoFullName;
       if (!repoFullName) {
-        return [];
+        const repo = await ctx.db.get(state.repoId);
+        if (!repo) continue;
+        repoFullName = repo.fullName;
       }
-
-      return [
-        {
-          repoFullName,
-          state: state.state,
-          starredAt: state.starredAt,
-          lastViewedAt: state.lastViewedAt,
-          lastTouchedAt: state.lastTouchedAt,
-          tags: state.tags,
-          noteCount: state.noteCount,
-        },
-      ];
-    });
+      results.push({
+        repoFullName,
+        state: state.state,
+        starredAt: state.starredAt,
+        lastViewedAt: state.lastViewedAt,
+        lastTouchedAt: state.lastTouchedAt,
+        tags: state.tags,
+        noteCount: state.noteCount,
+      });
+    }
+    return results;
   },
 });
 
@@ -189,12 +176,11 @@ export const listUserNotes = query({
       .withIndex("by_authUserId_repoId", (q) => q.eq("authUserId", args.authUserId))
       .collect();
 
-    const repoIds = [...new Set(notes.map((note) => note.repoId))];
-    const repos = await Promise.all(repoIds.map((repoId) => ctx.db.get(repoId)));
+    if (notes.length === 0) return [];
+
+    const allRepos = await ctx.db.query("repoCatalog").collect();
     const fullNameByRepoId = new Map(
-      repos
-        .filter((repo): repo is NonNullable<typeof repo> => Boolean(repo))
-        .map((repo) => [repo._id, repo.fullName])
+      allRepos.map((repo) => [repo._id, repo.fullName])
     );
 
     return notes.flatMap((note) => {
@@ -234,14 +220,11 @@ export const listPortfolioEvents = query({
       .query("portfolioEvents")
       .withIndex("by_authUserId", (q) => q.eq("authUserId", args.authUserId))
       .order("desc")
-      .collect();
+      .take(8192);
 
-    const repoIds = [...new Set(events.map((event) => event.repoId).filter(Boolean))];
-    const repos = await Promise.all(repoIds.map((repoId) => ctx.db.get(repoId!)));
+    const allRepos = await ctx.db.query("repoCatalog").collect();
     const fullNameByRepoId = new Map(
-      repos
-        .filter((repo): repo is NonNullable<typeof repo> => Boolean(repo))
-        .map((repo) => [repo._id, repo.fullName])
+      allRepos.map((repo) => [repo._id, repo.fullName])
     );
 
     return events.map((event) => ({
@@ -528,6 +511,7 @@ export const upsertStarEdges = mutation({
 
       if (existing) {
         await ctx.db.patch(existing._id, {
+          repoFullName: repo.fullName,
           state: existing.state,
           starredAt: existing.starredAt ?? edge.starredAt,
           lastTouchedAt: args.touchedAt,
@@ -541,6 +525,7 @@ export const upsertStarEdges = mutation({
       await ctx.db.insert("userRepoStates", {
         authUserId: args.authUserId,
         repoId: repo._id,
+        repoFullName: repo.fullName,
         state: "saved",
         starredAt: edge.starredAt,
         lastViewedAt: undefined,
@@ -724,43 +709,45 @@ export const listRepoSnapshotsByFullNames = query({
     })
   ),
   handler: async (ctx, args) => {
-    const normalizedFullNames = [...new Set(args.fullNames.map((fullName) => fullName.toLowerCase()))];
-    const repoCatalog = await ctx.db.query("repoCatalog").collect();
-    const repos = normalizedFullNames
-      .map((fullName) => repoCatalog.find((repo) => repo.fullName.toLowerCase() === fullName) ?? null)
-      .filter((repo): repo is NonNullable<typeof repo> => Boolean(repo));
+    const requestedNames = new Set(args.fullNames.map((n) => n.toLowerCase()));
+    const allRepos = await ctx.db.query("repoCatalog").collect();
+    const repos = allRepos.filter((repo) => requestedNames.has(repo.fullName.toLowerCase()));
     const repoIds = repos.map((repo) => repo._id);
     const fullNameByRepoId = new Map(repos.map((repo) => [repo._id, repo.fullName]));
 
-    const snapshots = await Promise.all(
-      repoIds.map(async (repoId) => ({
-        repoId,
-        items: await ctx.db
-          .query("repoSnapshots")
-          .withIndex("by_repoId", (q) => q.eq("repoId", repoId))
-          .order("desc")
-          .take(16),
-      }))
-    );
+    const repoIdSet = new Set(repoIds.map((id) => id.toString()));
+    const allSnapshots = await ctx.db.query("repoSnapshots").collect();
 
-    return snapshots.flatMap(({ repoId, items }) => {
-      const repoFullName = fullNameByRepoId.get(repoId);
-      if (!repoFullName) {
-        return [];
+    const snapshotsByRepoId = new Map<string, typeof allSnapshots>();
+    for (const snapshot of allSnapshots) {
+      if (!repoIdSet.has(snapshot.repoId.toString())) continue;
+      const key = snapshot.repoId.toString();
+      const existing = snapshotsByRepoId.get(key) ?? [];
+      existing.push(snapshot);
+      snapshotsByRepoId.set(key, existing);
+    }
+
+    const results = [];
+    for (const [repoIdStr, items] of snapshotsByRepoId) {
+      const repoFullName = fullNameByRepoId.get(repoIdStr as any);
+      if (!repoFullName) continue;
+
+      items.sort((a, b) => b.capturedAt - a.capturedAt);
+      for (const snapshot of items.slice(0, 16)) {
+        results.push({
+          repoFullName,
+          capturedAt: snapshot.capturedAt,
+          stars: snapshot.stars,
+          forks: snapshot.forks,
+          openIssues: snapshot.openIssues,
+          pushedAt: snapshot.pushedAt,
+          latestReleaseAt: snapshot.latestReleaseAt,
+          momentumScore: snapshot.momentumScore,
+          neglectScore: snapshot.neglectScore,
+        });
       }
-
-      return items.map((snapshot) => ({
-        repoFullName,
-        capturedAt: snapshot.capturedAt,
-        stars: snapshot.stars,
-        forks: snapshot.forks,
-        openIssues: snapshot.openIssues,
-        pushedAt: snapshot.pushedAt,
-        latestReleaseAt: snapshot.latestReleaseAt,
-        momentumScore: snapshot.momentumScore,
-        neglectScore: snapshot.neglectScore,
-      }));
-    });
+    }
+    return results;
   },
 });
 
