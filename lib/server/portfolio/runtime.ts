@@ -40,11 +40,14 @@ import {
   generateNeglectSignals,
 } from "@/lib/services";
 import { GitHubApiGateway } from "@/lib/adapters/github/githubApiGateway";
+import { queryWithOlderShape } from "@/lib/server/portfolio/convexCompat";
 import {
   buildDerivedArtifacts,
   buildRuntimeRepoClusters,
   buildSnapshotMap,
   deriveUserTouchCount14d,
+  snapshotBatches,
+  snapshotsLeftOut,
 } from "@/lib/server/portfolio/artifacts";
 import {
   buildReadmeEnrichment,
@@ -618,14 +621,28 @@ class ConvexPortfolioEventStore implements PortfolioEventStore {
 class ConvexSnapshotStore implements SnapshotStore {
   constructor(private readonly client: ConvexHttpClient) {}
 
-  async listLatest(repoIds: string[]) {
+  async listLatest(repoIds: string[], limitPerRepo?: number) {
     if (repoIds.length === 0) {
       return [];
     }
 
-    const snapshots = await this.client.query(api.portfolio.listRepoSnapshotsByFullNames, {
-      fullNames: repoIds,
-    });
+    const whole = () => this.client.query(api.portfolio.listRepoSnapshotsByFullNames, { fullNames: repoIds });
+    const snapshots =
+      limitPerRepo === undefined
+        ? await whole()
+        : await queryWithOlderShape(
+            () => this.client.query(api.portfolio.listRepoSnapshotsByFullNames, { fullNames: repoIds, limitPerRepo }),
+            async () => {
+              const kept = new Map<string, number>();
+              return (await whole())
+                .sort((left, right) => right.capturedAt - left.capturedAt)
+                .filter((snapshot) => {
+                  const count = (kept.get(snapshot.repoFullName) ?? 0) + 1;
+                  kept.set(snapshot.repoFullName, count);
+                  return count <= limitPerRepo;
+                });
+            }
+          );
 
     return snapshots
       .filter((snapshot) => repoIds.includes(snapshot.repoFullName.toLowerCase()))
@@ -645,23 +662,21 @@ class ConvexSnapshotStore implements SnapshotStore {
   }
 
   async saveMany(snapshots: RepoSnapshotDaily[]) {
-    if (snapshots.length === 0) {
-      return;
+    for (const batch of snapshotBatches(snapshots)) {
+      await this.client.mutation(api.portfolio.saveRepoSnapshots, {
+        snapshots: batch.map((snapshot) => ({
+          repoFullName: snapshot.repoId,
+          capturedAt: snapshot.snapshotDate.getTime(),
+          stars: snapshot.stargazersCount,
+          forks: snapshot.forksCount,
+          openIssues: snapshot.openIssuesCount,
+          pushedAt: snapshot.pushedAt?.getTime() ?? undefined,
+          latestReleaseAt: snapshot.lastReleaseAt?.getTime() ?? undefined,
+          momentumScore: snapshot.momentumScore ?? undefined,
+          neglectScore: snapshot.neglectScore ?? undefined,
+        })),
+      });
     }
-
-    await this.client.mutation(api.portfolio.saveRepoSnapshots, {
-      snapshots: snapshots.map((snapshot) => ({
-        repoFullName: snapshot.repoId,
-        capturedAt: snapshot.snapshotDate.getTime(),
-        stars: snapshot.stargazersCount,
-        forks: snapshot.forksCount,
-        openIssues: snapshot.openIssuesCount,
-        pushedAt: snapshot.pushedAt?.getTime() ?? undefined,
-        latestReleaseAt: snapshot.lastReleaseAt?.getTime() ?? undefined,
-        momentumScore: snapshot.momentumScore ?? undefined,
-        neglectScore: snapshot.neglectScore ?? undefined,
-      })),
-    });
   }
 }
 
@@ -706,6 +721,9 @@ class ConvexReportSnapshotStore implements ReportSnapshotStore {
   }
 }
 
+// Reports compare a repo's newest snapshot with the one before it, so older ones are not loaded.
+const SNAPSHOTS_PER_REPO_FOR_REPORTS = 2;
+
 async function persistDerivedArtifacts(input: {
   userId: string;
   githubLogin: string | null;
@@ -716,8 +734,13 @@ async function persistDerivedArtifacts(input: {
   events: PortfolioEvent[];
   snapshotStore: SnapshotStore;
   reportStore: ReportSnapshotStore;
+  // Only a sync brings new GitHub numbers. A click or a note must not rewrite every repo's snapshot.
+  saveSnapshots: boolean;
 }) {
-  const existingSnapshots = await input.snapshotStore.listLatest(input.repositories.map((repo) => repo.id));
+  const existingSnapshots = await input.snapshotStore.listLatest(
+    input.repositories.map((repo) => repo.id),
+    SNAPSHOTS_PER_REPO_FOR_REPORTS
+  );
   const { snapshots, reports } = await buildDerivedArtifacts({
     userId: input.userId,
     githubLogin: input.githubLogin,
@@ -729,9 +752,20 @@ async function persistDerivedArtifacts(input: {
     existingSnapshots,
   });
 
-  await input.snapshotStore.saveMany(snapshots);
+  if (input.saveSnapshots) {
+    await input.snapshotStore.saveMany(snapshots);
+  }
   for (const report of reports) {
     await input.reportStore.save(input.userId, report);
+  }
+  if (!input.saveSnapshots) {
+    // A click still fills in what a sync left out, so a sync that stopped early leaves no lasting gap.
+    // It comes last and may fail: the click and its reports are already stored.
+    try {
+      await input.snapshotStore.saveMany(snapshotsLeftOut(snapshots, existingSnapshots));
+    } catch (error) {
+      console.warn("Could not fill in missing snapshots; the next sync or click will try again.", error);
+    }
   }
 }
 
@@ -1079,6 +1113,7 @@ function getTestRuntime(): PortfolioRuntime {
         events: await runtime.eventStore.listByUser(request.userId),
         snapshotStore: runtime.snapshotStore,
         reportStore: runtime.reportStore,
+        saveSnapshots: true,
       });
       await persistTestRuntimeState(runtime, request.userId);
       return result;
@@ -1123,6 +1158,7 @@ function getTestRuntime(): PortfolioRuntime {
         events: await runtime.eventStore.listByUser(request.userId),
         snapshotStore: runtime.snapshotStore,
         reportStore: runtime.reportStore,
+        saveSnapshots: false,
       });
       await persistTestRuntimeState(runtime, request.userId);
 
@@ -1166,6 +1202,7 @@ function getTestRuntime(): PortfolioRuntime {
         events: await runtime.eventStore.listByUser(request.userId),
         snapshotStore: runtime.snapshotStore,
         reportStore: runtime.reportStore,
+        saveSnapshots: false,
       });
       await persistTestRuntimeState(runtime, request.userId);
 
@@ -1335,20 +1372,12 @@ function getConvexRuntime(): PortfolioRuntime {
         events: await eventStore.listByUser(request.userId),
         snapshotStore,
         reportStore,
+        saveSnapshots: true,
       });
       return result;
     },
     async addNote(request) {
-      const existingPortfolio = await loadPortfolioData({
-        userId: request.userId,
-        repoCatalogStore,
-        userRepoStateStore,
-        userNoteStore,
-      });
-      const repoId =
-        existingPortfolio.repositories.find(
-          (repo) => repo.fullName.toLowerCase() === request.repoFullName.toLowerCase()
-        )?.id ?? request.repoFullName.toLowerCase();
+      const repoId = request.repoFullName.toLowerCase();
       const note = await createAddUserNoteService({
         noteStore: userNoteStore,
         stateStore: userRepoStateStore,
@@ -1377,20 +1406,12 @@ function getConvexRuntime(): PortfolioRuntime {
         events: await eventStore.listByUser(request.userId),
         snapshotStore,
         reportStore,
+        saveSnapshots: false,
       });
       return note;
     },
     async changeRepoState(request) {
-      const existingPortfolio = await loadPortfolioData({
-        userId: request.userId,
-        repoCatalogStore,
-        userRepoStateStore,
-        userNoteStore,
-      });
-      const repoId =
-        existingPortfolio.repositories.find(
-          (repo) => repo.fullName.toLowerCase() === request.repoFullName.toLowerCase()
-        )?.id ?? request.repoFullName.toLowerCase();
+      const repoId = request.repoFullName.toLowerCase();
       const state = await createChangeRepoStateService({
         stateStore: userRepoStateStore,
         eventStore,
@@ -1417,6 +1438,7 @@ function getConvexRuntime(): PortfolioRuntime {
         events: await eventStore.listByUser(request.userId),
         snapshotStore,
         reportStore,
+        saveSnapshots: false,
       });
       return state;
     },

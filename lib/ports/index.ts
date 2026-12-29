@@ -55,7 +55,7 @@ export interface PortfolioEventStore {
 }
 
 export interface SnapshotStore {
-  listLatest(repoIds: string[]): Promise<RepoSnapshotDaily[]>;
+  listLatest(repoIds: string[], limitPerRepo?: number): Promise<RepoSnapshotDaily[]>;
   saveMany(snapshots: RepoSnapshotDaily[]): Promise<void>;
 }
 

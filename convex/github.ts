@@ -2,7 +2,7 @@ import { v } from "convex/values";
 import { action, internalAction } from "./_generated/server";
 import { api } from "./_generated/api";
 import { GitHubApiGateway } from "../lib/adapters/github/githubApiGateway";
-import { buildDerivedArtifacts } from "../lib/server/portfolio/artifacts";
+import { buildDerivedArtifacts, snapshotBatches } from "../lib/server/portfolio/artifacts";
 import { buildReadmeEnrichment, selectReadmeCandidates } from "../lib/server/portfolio/readme";
 import type {
   GitHubStarEdge,
@@ -303,7 +303,8 @@ async function loadPortfolioData(ctx: any, authUserId: string) {
 
   const [repoRows, snapshotRows] = (await Promise.all([
     ctx.runQuery(api.portfolio.listReposByFullNames, { fullNames }),
-    ctx.runQuery(api.portfolio.listRepoSnapshotsByFullNames, { fullNames }),
+    // Reports compare a repo's newest snapshot with the one before it, so older ones are not loaded.
+    ctx.runQuery(api.portfolio.listRepoSnapshotsByFullNames, { fullNames, limitPerRepo: 2 }),
   ])) as [RepoCatalogRow[], RepoSnapshotRow[]];
 
   return {
@@ -365,6 +366,10 @@ async function hydrateReadmesForConnection(input: {
   return input.repositories.map((repo) => enrichedById.get(repo.id) ?? repo);
 }
 
+function snapshotKey(snapshot: RepoSnapshotDaily) {
+  return `${snapshot.repoId}@${snapshot.snapshotDate.getTime()}`;
+}
+
 async function persistArtifacts(
   ctx: any,
   input: {
@@ -385,9 +390,23 @@ async function persistArtifacts(
     existingSnapshots: portfolio.snapshots,
   });
 
-  if (snapshots.length > 0) {
+  // A priority refresh touches a few repos, so only write snapshots that are new or changed that day.
+  const storedByKey = new Map(portfolio.snapshots.map((stored) => [snapshotKey(stored), stored]));
+  const changedSnapshots = snapshots.filter((snapshot) => {
+    const stored = storedByKey.get(snapshotKey(snapshot));
+    return (
+      !stored ||
+      stored.stargazersCount !== snapshot.stargazersCount ||
+      stored.forksCount !== snapshot.forksCount ||
+      stored.openIssuesCount !== snapshot.openIssuesCount ||
+      stored.pushedAt?.getTime() !== snapshot.pushedAt?.getTime() ||
+      stored.lastReleaseAt?.getTime() !== snapshot.lastReleaseAt?.getTime()
+    );
+  });
+
+  for (const batch of snapshotBatches(changedSnapshots)) {
     await ctx.runMutation(api.portfolio.saveRepoSnapshots, {
-      snapshots: snapshots.map((snapshot) => ({
+      snapshots: batch.map((snapshot) => ({
         repoFullName: snapshot.repoId,
         capturedAt: snapshot.snapshotDate.getTime(),
         stars: snapshot.stargazersCount,
