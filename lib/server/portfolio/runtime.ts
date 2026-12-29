@@ -618,13 +618,14 @@ class ConvexPortfolioEventStore implements PortfolioEventStore {
 class ConvexSnapshotStore implements SnapshotStore {
   constructor(private readonly client: ConvexHttpClient) {}
 
-  async listLatest(repoIds: string[]) {
+  async listLatest(repoIds: string[], limitPerRepo?: number) {
     if (repoIds.length === 0) {
       return [];
     }
 
     const snapshots = await this.client.query(api.portfolio.listRepoSnapshotsByFullNames, {
       fullNames: repoIds,
+      limitPerRepo,
     });
 
     return snapshots
@@ -706,6 +707,9 @@ class ConvexReportSnapshotStore implements ReportSnapshotStore {
   }
 }
 
+// Reports compare a repo's newest snapshot with the one before it, so older ones are not loaded.
+const SNAPSHOTS_PER_REPO_FOR_REPORTS = 2;
+
 async function persistDerivedArtifacts(input: {
   userId: string;
   githubLogin: string | null;
@@ -719,7 +723,10 @@ async function persistDerivedArtifacts(input: {
   // Only a sync brings new GitHub numbers. A click or a note must not rewrite every repo's snapshot.
   saveSnapshots: boolean;
 }) {
-  const existingSnapshots = await input.snapshotStore.listLatest(input.repositories.map((repo) => repo.id));
+  const existingSnapshots = await input.snapshotStore.listLatest(
+    input.repositories.map((repo) => repo.id),
+    SNAPSHOTS_PER_REPO_FOR_REPORTS
+  );
   const { snapshots, reports } = await buildDerivedArtifacts({
     userId: input.userId,
     githubLogin: input.githubLogin,

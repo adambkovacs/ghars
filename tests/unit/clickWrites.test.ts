@@ -193,6 +193,15 @@ describe("what a click costs", () => {
     await note(4);
     expect(count.writes).toEqual({ userNotes: 1, userRepoStates: 2, portfolioEvents: 1, reportSnapshots: 2 });
   });
+
+  it("a click reads the same number of documents however long the history is", async () => {
+    await seed({ stars: 12, days: 2 });
+    await click(4);
+    const shortHistory = count.reads;
+    await seed({ stars: 12, days: 16 });
+    await click(4);
+    expect(count.reads).toBe(shortHistory);
+  });
 });
 
 describe("what a click leaves behind", () => {
