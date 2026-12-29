@@ -47,21 +47,25 @@ let tables: Record<string, Doc[]>;
 let count: { reads: number; writes: Record<string, number> };
 const rows = (table: string) => (tables[table] ??= []);
 
-function query(table: string, filters: [string, unknown][] = [], sortKey = "_seq", descending = false) {
+function query(table: string, filters: [string, unknown, "gte"?][] = [], sortKey = "_seq", descending = false) {
+  const order = (a: Doc, b: Doc) => (a[sortKey] === b[sortKey] ? 0 : a[sortKey]! < b[sortKey]! ? -1 : 1);
   const run = (limit = Infinity) => {
     const found = rows(table)
-      .filter((row) => filters.every(([key, value]) => row[key] === value))
-      .sort((a, b) => (Number(a[sortKey]) - Number(b[sortKey])) * (descending ? -1 : 1))
+      .filter((row) => filters.every(([key, value, gte]) => (gte ? String(row[key]) >= String(value) : row[key] === value)))
+      .sort((a, b) => order(a, b) * (descending ? -1 : 1))
       .slice(0, limit);
     count.reads += found.length;
     return structuredClone(found);
   };
   return {
     withIndex(index: string, build: (q: unknown) => unknown) {
-      const eq: [string, unknown][] = [];
-      const q = { eq: (key: string, value: unknown) => (eq.push([key, value]), q) };
+      const eq: [string, unknown, "gte"?][] = [];
+      const q = {
+        eq: (key: string, value: unknown) => (eq.push([key, value]), q),
+        gte: (key: string, value: unknown) => (eq.push([key, value, "gte"]), q),
+      };
       build(q);
-      return query(table, eq, index.endsWith("_capturedAt") ? "capturedAt" : "_seq", descending);
+      return query(table, eq, index.endsWith("_capturedAt") ? "capturedAt" : index === "by_fullName" ? "fullName" : "_seq", descending);
     },
     order: (direction: string) => query(table, filters, sortKey, direction === "desc"),
     collect: async () => run(),
