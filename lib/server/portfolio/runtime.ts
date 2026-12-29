@@ -752,12 +752,20 @@ async function persistDerivedArtifacts(input: {
     existingSnapshots,
   });
 
-  // A click still fills in what a sync left out, so a sync that stopped early leaves no lasting gap.
-  await input.snapshotStore.saveMany(
-    input.saveSnapshots ? snapshots : snapshotsLeftOut(snapshots, existingSnapshots)
-  );
+  if (input.saveSnapshots) {
+    await input.snapshotStore.saveMany(snapshots);
+  }
   for (const report of reports) {
     await input.reportStore.save(input.userId, report);
+  }
+  if (!input.saveSnapshots) {
+    // A click still fills in what a sync left out, so a sync that stopped early leaves no lasting gap.
+    // It comes last and may fail: the click and its reports are already stored.
+    try {
+      await input.snapshotStore.saveMany(snapshotsLeftOut(snapshots, existingSnapshots));
+    } catch (error) {
+      console.warn("Could not fill in missing snapshots; the next sync or click will try again.", error);
+    }
   }
 }
 

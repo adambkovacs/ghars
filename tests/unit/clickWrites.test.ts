@@ -103,12 +103,14 @@ db.call = (ref, args) => {
   return modules[file][name]._handler(ctx, args);
 };
 
-async function seed(input: { stars: number; days: number; lastDay?: number; watching?: number }) {
+async function seed(input: {
+  stars: number; days: number; lastDay?: number; watching?: number; name?: (index: number) => string;
+}) {
   tables = {};
   count = { reads: 0, writes: {} };
   const lastDay = input.lastDay ?? TODAY;
   for (let index = 0; index < input.stars; index += 1) {
-    const fullName = nameOf(index);
+    const fullName = (input.name ?? nameOf)(index);
     const [owner, name] = fullName.split("/");
     const repoId = await ctx.db.insert("repoCatalog", {
       fullName, owner, name, topics: [index % 2 ? "ai" : "cli"], primaryLanguage: "Go",
@@ -278,6 +280,21 @@ describe("a sync that saved the catalogue but not every snapshot", () => {
     expect(count.writes.repoSnapshots).toBeUndefined();
   });
 
+  it("does not fail the click when the fill-in cannot be saved", async () => {
+    await seed({ stars: 12, days: 3, lastDay: TODAY - DAY });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    intercept<SaveArgs>("portfolio:saveRepoSnapshots", () => {
+      throw new Error("[Request ID: 0123456789abcdef] Server Error");
+    });
+
+    await expect(click(3)).resolves.toMatchObject({ state: "started" });
+
+    expect(count.writes).toEqual({ userRepoStates: 1, portfolioEvents: 1, reportSnapshots: 2 });
+    expect(storedReports()).toEqual(await reportsFromFullHistory());
+    expect(snapshotsOn(TODAY)).toHaveLength(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ["the next click", () => click(3)],
     ["the same sync run again", importAll],
@@ -301,14 +318,14 @@ describe("saving snapshots for a large account", () => {
   // One mutation looks every repo up by name, so its size must not grow with the account.
   const MOST_PER_CALL = 50;
 
-  it("an import saves them in bounded calls and misses none", async () => {
-    await seed({ stars: 230, days: 1, lastDay: TODAY - DAY });
+  it("an import of 1,000 repos under one owner saves them in bounded calls and misses none", async () => {
+    await seed({ stars: 1000, days: 0, name: (index) => `BigOwner/Repo${index}` });
     const saves = intercept<SaveArgs>("portfolio:saveRepoSnapshots");
     await importAll();
-    expect(saves.map((save) => save.snapshots.length)).toEqual([50, 50, 50, 50, 30]);
+    expect(saves).toHaveLength(20);
     expect(Math.max(...saves.map((save) => save.snapshots.length))).toBeLessThanOrEqual(MOST_PER_CALL);
-    expect(new Set(saves.flatMap((save) => save.snapshots.map((snapshot) => snapshot.repoFullName))).size).toBe(230);
-    expect(snapshotsOn(TODAY)).toHaveLength(230);
+    expect(new Set(saves.flatMap((save) => save.snapshots.map((snapshot) => snapshot.repoFullName))).size).toBe(1000);
+    expect(snapshotsOn(TODAY)).toHaveLength(1000);
   });
 
   it("the first refresh of a day saves them in bounded calls and misses none", async () => {
