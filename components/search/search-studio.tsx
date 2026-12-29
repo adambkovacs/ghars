@@ -1,13 +1,25 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Command, Search, Sparkle } from "lucide-react";
 import { changeRepoStateAction } from "@/app/repo/[owner]/[name]/actions";
 import { RepoStateForm } from "@/components/repo/repo-state-form";
 import type { RepoCatalog, SearchFilters, UserNote, UserRepoState } from "@/lib/domain/types";
 import type { PortfolioSearchChip, PortfolioSearchSavedView } from "@/lib/server/portfolio/runtime";
 import { searchPortfolio } from "@/lib/services/searchPortfolio";
+
+const PAGE_SIZE = 20;
+
+// Outlives the component, so Back returns to a list still tall enough to restore the scroll position.
+let lastVisible = PAGE_SIZE;
+let returning = false;
+if (typeof window !== "undefined") {
+  window.addEventListener("popstate", () => {
+    returning = window.location.pathname === "/search";
+  });
+}
 
 type SearchStudioProps = {
   repositories: RepoCatalog[];
@@ -30,6 +42,10 @@ export function SearchStudio({
   const [activeViewId, setActiveViewId] = useState("all");
   const [filters, setFilters] = useState<SearchFilters | undefined>(undefined);
 
+  const [visible, setVisible] = useState(() => (returning ? lastVisible : PAGE_SIZE));
+  const listRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLButtonElement>(null);
+
   const results = useMemo(
     () =>
       searchPortfolio({
@@ -43,6 +59,34 @@ export function SearchStudio({
   );
 
   const activeView = savedViews.find((view) => view.id === activeViewId) ?? null;
+
+  useEffect(() => {
+    lastVisible = visible;
+    returning = false;
+  }, [visible]);
+
+  // Re-observe after each batch: an observer only fires when intersection changes.
+  useEffect(() => {
+    const button = moreRef.current;
+    if (!button || typeof IntersectionObserver === "undefined") return;
+
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        // Never move a focused button away from a keyboard user; they press it instead.
+        if (entry.isIntersecting && document.activeElement !== button) {
+          setVisible((count) => count + PAGE_SIZE);
+        }
+      },
+      { rootMargin: "800px" }
+    );
+    observer.observe(button);
+    return () => observer.disconnect();
+  }, [visible, results.length]);
+
+  const showMore = () => {
+    flushSync(() => setVisible(visible + PAGE_SIZE));
+    listRef.current?.querySelectorAll("article")[visible]?.querySelector("a")?.focus();
+  };
 
   return (
     <div className="grid gap-6 lg:grid-cols-[280px_1fr]">
@@ -67,6 +111,7 @@ export function SearchStudio({
                     setActiveViewId(view.id);
                     setQuery(view.query);
                     setFilters(view.filters);
+                    setVisible(PAGE_SIZE);
                   }}
                   className={`w-full rounded-[1.4rem] border p-3 text-left transition ${
                     active
@@ -92,7 +137,10 @@ export function SearchStudio({
             <Search className="h-5 w-5 text-cyan-200" />
             <input
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setVisible(PAGE_SIZE);
+              }}
               placeholder="Search notes, README context, topics, language, state, or repo name"
               className="w-full bg-transparent text-base text-white outline-none placeholder:text-slate-500"
             />
@@ -106,6 +154,7 @@ export function SearchStudio({
                   setActiveViewId("all");
                   setFilters(undefined);
                   setQuery(chip.query);
+                  setVisible(PAGE_SIZE);
                 }}
                 className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs uppercase tracking-[0.18em] text-slate-300 transition hover:border-cyan-300/20 hover:text-white"
               >
@@ -131,6 +180,7 @@ export function SearchStudio({
                     setActiveViewId("all");
                     setQuery("");
                     setFilters(undefined);
+                    setVisible(PAGE_SIZE);
                   }}
                   className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1 text-xs uppercase tracking-[0.18em] text-slate-300 transition hover:border-white/20 hover:text-white"
                 >
@@ -146,8 +196,8 @@ export function SearchStudio({
             No repos match the current query. Try a repo name, topic, language, state, or something from your notes.
           </div>
         ) : (
-          <div className="grid gap-4 xl:grid-cols-2">
-            {results.map((result) => {
+          <div ref={listRef} className="grid gap-4 xl:grid-cols-2">
+            {results.slice(0, visible).map((result) => {
               const latestNote =
                 result.notes[0]?.content ??
                 result.repo.readmeSummary ??
@@ -213,6 +263,17 @@ export function SearchStudio({
             })}
           </div>
         )}
+
+        {visible < results.length ? (
+          <button
+            ref={moreRef}
+            type="button"
+            onClick={showMore}
+            className="w-full rounded-full border border-white/10 bg-white/[0.03] px-4 py-3 text-sm text-slate-300 transition hover:border-cyan-300/20 hover:text-white"
+          >
+            Show more
+          </button>
+        ) : null}
       </div>
     </div>
   );
