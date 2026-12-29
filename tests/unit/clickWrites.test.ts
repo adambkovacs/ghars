@@ -181,9 +181,35 @@ beforeEach(() => {
     pushedAt: new Date(NOW), archived: false, lastReleaseAt: null,
   }));
 });
+const runFunction = db.call;
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
+  db.call = runFunction;
 });
+
+/** Runs `handle` in place of every call to one Convex function, and lists the arguments it was sent. */
+function intercept<Args>(name: string, handle?: (args: Args, call: number) => Promise<unknown> | undefined) {
+  const sent: Args[] = [];
+  db.call = (ref, args) => {
+    if (getFunctionName(ref as Parameters<typeof getFunctionName>[0]) !== name) {
+      return runFunction(ref, args);
+    }
+    sent.push(structuredClone(args) as Args);
+    return handle?.(args as Args, sent.length) ?? runFunction(ref, args);
+  };
+  return sent;
+}
+type SaveArgs = { snapshots: { repoFullName: string }[] };
+const importAll = async () => {
+  const edges = await Promise.all(
+    rows("repoCatalog").map(async (row) => ({ repo: await getRepo(String(row.fullName)), starredAt: new Date(NOW - 90 * DAY) }))
+  );
+  listStarred.mockResolvedValue({ edges, nextCursor: null });
+  return await getPortfolioRuntime().importPortfolio({
+    userId: USER, githubUserId: USER, githubLogin: "synthetic", accessToken: "synthetic",
+  });
+};
 
 describe("what a click costs", () => {
   it.each([12, 60])("a state click writes the state, the event and two reports at %i stars", async (stars) => {
@@ -226,7 +252,92 @@ describe("what a click leaves behind", () => {
     ]);
     expect(storedReports()).toEqual(await reportsFromFullHistory());
     expect(storedReports()[0].summary).toContain("1 started");
-    expect(rows("repoSnapshots")).toEqual(snapshotsBefore);
+    // Stored snapshots are never rewritten. A sync day that has none gets one per repo, once.
+    expect(rows("repoSnapshots").slice(0, snapshotsBefore.length)).toEqual(snapshotsBefore);
+    expect(rows("repoSnapshots")).toHaveLength(snapshotsBefore.length + (lastDay === TODAY ? 0 : 12));
+  });
+});
+
+describe("a sync that saved the catalogue but not every snapshot", () => {
+  it("is completed by the next click, which then writes no snapshot again", async () => {
+    await seed({ stars: 12, days: 3 });
+    const kept = rows("repoSnapshots").filter((row) => row.capturedAt !== TODAY || Number(row.stars) % 4 === 0);
+    const missing = rows("repoSnapshots").length - kept.length;
+    tables.repoSnapshots = structuredClone(kept);
+    expect(missing).toBeGreaterThan(0);
+
+    await click(3);
+    expect(count.writes.repoSnapshots).toBe(missing);
+    expect(snapshotsOn(TODAY).map((row) => row.stars).sort()).toEqual(Array.from({ length: 12 }, (_, index) => 1000 + index));
+    expect(rows("repoSnapshots").slice(0, kept.length)).toEqual(kept);
+    expect(storedReports()).toEqual(await reportsFromFullHistory());
+
+    count = { reads: 0, writes: {} };
+    await click(4);
+    expect(count.writes.repoSnapshots).toBeUndefined();
+  });
+
+  it.each([
+    ["the next click", () => click(3)],
+    ["the same sync run again", importAll],
+  ])("is completed by %s after the connection dropped part way through the save", async (_label, repair) => {
+    await seed({ stars: 120, days: 2, lastDay: TODAY - DAY });
+    intercept<SaveArgs>("portfolio:saveRepoSnapshots", (_args, call) => {
+      if (call === 2) throw new TypeError("fetch failed");
+    });
+    await expect(importAll()).rejects.toThrow("fetch failed");
+    expect(snapshotsOn(TODAY).length).toBeGreaterThan(0);
+    expect(snapshotsOn(TODAY).length).toBeLessThan(120);
+
+    db.call = runFunction;
+    await repair();
+    expect(snapshotsOn(TODAY).map((row) => row.stars)).toEqual(Array(120).fill(5000));
+    expect(rows("repoSnapshots")).toHaveLength(360);
+  });
+});
+
+describe("saving snapshots for a large account", () => {
+  // One mutation looks every repo up by name, so its size must not grow with the account.
+  const MOST_PER_CALL = 50;
+
+  it("an import saves them in bounded calls and misses none", async () => {
+    await seed({ stars: 230, days: 1, lastDay: TODAY - DAY });
+    const saves = intercept<SaveArgs>("portfolio:saveRepoSnapshots");
+    await importAll();
+    expect(saves.map((save) => save.snapshots.length)).toEqual([50, 50, 50, 50, 30]);
+    expect(Math.max(...saves.map((save) => save.snapshots.length))).toBeLessThanOrEqual(MOST_PER_CALL);
+    expect(new Set(saves.flatMap((save) => save.snapshots.map((snapshot) => snapshot.repoFullName))).size).toBe(230);
+    expect(snapshotsOn(TODAY)).toHaveLength(230);
+  });
+
+  it("the first refresh of a day saves them in bounded calls and misses none", async () => {
+    await seed({ stars: 230, days: 1, lastDay: TODAY - DAY, watching: 2 });
+    const saves = intercept<SaveArgs>("portfolio:saveRepoSnapshots");
+    await priorityCron();
+    expect(saves.map((save) => save.snapshots.length)).toEqual([50, 50, 50, 50, 30]);
+    expect(snapshotsOn(TODAY)).toHaveLength(230);
+  });
+});
+
+describe("Convex functions deployed before a click could ask for two snapshots per repo", () => {
+  it.each([
+    ["a development deployment", "ArgumentValidationError: Object contains extra field `limitPerRepo` that is not in the validator."],
+    ["a production deployment", "[Request ID: 0123456789abcdef] Server Error"],
+  ])("still store the click and the same reports on %s", async (_label, message) => {
+    await seed({ stars: 12, days: 5 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // An older function rejects a call that carries an argument it does not declare.
+    const lists = intercept<{ limitPerRepo?: number }>("portfolio:listRepoSnapshotsByFullNames", (args) => {
+      if ("limitPerRepo" in JSON.parse(JSON.stringify(args))) throw new Error(message);
+    });
+
+    await click(3);
+
+    expect(lists.map((args) => "limitPerRepo" in args)).toEqual([true, false]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(count.writes).toEqual({ userRepoStates: 1, portfolioEvents: 1, reportSnapshots: 2 });
+    expect(storedReports()).toEqual(await reportsFromFullHistory());
+    expect(storedReports()[0].summary).toContain("1 started");
   });
 });
 

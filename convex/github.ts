@@ -2,7 +2,7 @@ import { v } from "convex/values";
 import { action, internalAction } from "./_generated/server";
 import { api } from "./_generated/api";
 import { GitHubApiGateway } from "../lib/adapters/github/githubApiGateway";
-import { buildDerivedArtifacts } from "../lib/server/portfolio/artifacts";
+import { buildDerivedArtifacts, snapshotBatches } from "../lib/server/portfolio/artifacts";
 import { buildReadmeEnrichment, selectReadmeCandidates } from "../lib/server/portfolio/readme";
 import type {
   GitHubStarEdge,
@@ -404,9 +404,9 @@ async function persistArtifacts(
     );
   });
 
-  if (changedSnapshots.length > 0) {
+  for (const batch of snapshotBatches(changedSnapshots)) {
     await ctx.runMutation(api.portfolio.saveRepoSnapshots, {
-      snapshots: changedSnapshots.map((snapshot) => ({
+      snapshots: batch.map((snapshot) => ({
         repoFullName: snapshot.repoId,
         capturedAt: snapshot.snapshotDate.getTime(),
         stars: snapshot.stargazersCount,

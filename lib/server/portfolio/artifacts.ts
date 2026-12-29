@@ -22,6 +22,28 @@ export function deriveUserTouchCount14d(state: UserRepoState, now: Date) {
   return Math.max(0, 14 - Math.min(14, daysSinceTouch));
 }
 
+// One mutation looks every repo up by name, so snapshots are saved this many at a time. A call then
+// stays far below Convex's per-function limits whatever the size of the account.
+const SNAPSHOTS_PER_SAVE = 50;
+
+export function snapshotBatches<T>(snapshots: T[]) {
+  return Array.from({ length: Math.ceil(snapshots.length / SNAPSHOTS_PER_SAVE) }, (_, batch) =>
+    snapshots.slice(batch * SNAPSHOTS_PER_SAVE, (batch + 1) * SNAPSHOTS_PER_SAVE)
+  );
+}
+
+/**
+ * The snapshots of repos that have nothing stored for that day or a later one: what a sync left out
+ * when it saved the catalogue and then stopped. `stored` must hold each repo's newest snapshot.
+ */
+export function snapshotsLeftOut(snapshots: RepoSnapshotDaily[], stored: RepoSnapshotDaily[]) {
+  const newest = new Map<string, number>();
+  for (const { repoId, snapshotDate } of stored) {
+    newest.set(repoId, Math.max(newest.get(repoId) ?? -Infinity, snapshotDate.getTime()));
+  }
+  return snapshots.filter((snapshot) => (newest.get(snapshot.repoId) ?? -Infinity) < snapshot.snapshotDate.getTime());
+}
+
 export function buildSnapshotMap(snapshots: RepoSnapshotDaily[]) {
   const snapshotMap = new Map<string, RepoSnapshotDaily[]>();
 

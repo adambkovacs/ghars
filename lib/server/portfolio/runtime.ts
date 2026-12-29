@@ -19,6 +19,7 @@ import type {
 } from "@/lib/domain/types";
 import { demoRepositories, demoSnapshots, demoStates } from "@/lib/demo/portfolio";
 import { appEnv } from "@/lib/env/app-env";
+import { queryWithOlderShape } from "@/lib/server/portfolio/convexCompat";
 import type {
   Clock,
   GitHubGateway,
@@ -45,6 +46,8 @@ import {
   buildRuntimeRepoClusters,
   buildSnapshotMap,
   deriveUserTouchCount14d,
+  snapshotBatches,
+  snapshotsLeftOut,
 } from "@/lib/server/portfolio/artifacts";
 import {
   buildReadmeEnrichment,
@@ -623,10 +626,23 @@ class ConvexSnapshotStore implements SnapshotStore {
       return [];
     }
 
-    const snapshots = await this.client.query(api.portfolio.listRepoSnapshotsByFullNames, {
-      fullNames: repoIds,
-      limitPerRepo,
-    });
+    const whole = () => this.client.query(api.portfolio.listRepoSnapshotsByFullNames, { fullNames: repoIds });
+    const snapshots =
+      limitPerRepo === undefined
+        ? await whole()
+        : await queryWithOlderShape(
+            () => this.client.query(api.portfolio.listRepoSnapshotsByFullNames, { fullNames: repoIds, limitPerRepo }),
+            async () => {
+              const kept = new Map<string, number>();
+              return (await whole())
+                .sort((left, right) => right.capturedAt - left.capturedAt)
+                .filter((snapshot) => {
+                  const count = (kept.get(snapshot.repoFullName) ?? 0) + 1;
+                  kept.set(snapshot.repoFullName, count);
+                  return count <= limitPerRepo;
+                });
+            }
+          );
 
     return snapshots
       .filter((snapshot) => repoIds.includes(snapshot.repoFullName.toLowerCase()))
@@ -646,23 +662,21 @@ class ConvexSnapshotStore implements SnapshotStore {
   }
 
   async saveMany(snapshots: RepoSnapshotDaily[]) {
-    if (snapshots.length === 0) {
-      return;
+    for (const batch of snapshotBatches(snapshots)) {
+      await this.client.mutation(api.portfolio.saveRepoSnapshots, {
+        snapshots: batch.map((snapshot) => ({
+          repoFullName: snapshot.repoId,
+          capturedAt: snapshot.snapshotDate.getTime(),
+          stars: snapshot.stargazersCount,
+          forks: snapshot.forksCount,
+          openIssues: snapshot.openIssuesCount,
+          pushedAt: snapshot.pushedAt?.getTime() ?? undefined,
+          latestReleaseAt: snapshot.lastReleaseAt?.getTime() ?? undefined,
+          momentumScore: snapshot.momentumScore ?? undefined,
+          neglectScore: snapshot.neglectScore ?? undefined,
+        })),
+      });
     }
-
-    await this.client.mutation(api.portfolio.saveRepoSnapshots, {
-      snapshots: snapshots.map((snapshot) => ({
-        repoFullName: snapshot.repoId,
-        capturedAt: snapshot.snapshotDate.getTime(),
-        stars: snapshot.stargazersCount,
-        forks: snapshot.forksCount,
-        openIssues: snapshot.openIssuesCount,
-        pushedAt: snapshot.pushedAt?.getTime() ?? undefined,
-        latestReleaseAt: snapshot.lastReleaseAt?.getTime() ?? undefined,
-        momentumScore: snapshot.momentumScore ?? undefined,
-        neglectScore: snapshot.neglectScore ?? undefined,
-      })),
-    });
   }
 }
 
@@ -738,9 +752,10 @@ async function persistDerivedArtifacts(input: {
     existingSnapshots,
   });
 
-  if (input.saveSnapshots) {
-    await input.snapshotStore.saveMany(snapshots);
-  }
+  // A click still fills in what a sync left out, so a sync that stopped early leaves no lasting gap.
+  await input.snapshotStore.saveMany(
+    input.saveSnapshots ? snapshots : snapshotsLeftOut(snapshots, existingSnapshots)
+  );
   for (const report of reports) {
     await input.reportStore.save(input.userId, report);
   }
