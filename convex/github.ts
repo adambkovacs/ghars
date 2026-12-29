@@ -1,7 +1,7 @@
 import { v } from "convex/values";
 import { action, internalAction } from "./_generated/server";
 import { api } from "./_generated/api";
-import { GitHubApiGateway } from "../lib/adapters/github/githubApiGateway";
+import { GitHubApiGateway, REPO_BATCH_SIZE } from "../lib/adapters/github/githubApiGateway";
 import { buildDerivedArtifacts } from "../lib/server/portfolio/artifacts";
 import { buildReadmeEnrichment, selectReadmeCandidates } from "../lib/server/portfolio/readme";
 import type {
@@ -371,9 +371,10 @@ async function persistArtifacts(
     authUserId: string;
     githubLogin: string;
     lastSyncedAt: Date;
+    portfolio?: Awaited<ReturnType<typeof loadPortfolioData>>;
   }
 ) {
-  const portfolio = await loadPortfolioData(ctx, input.authUserId);
+  const portfolio = input.portfolio ?? (await loadPortfolioData(ctx, input.authUserId));
   const { snapshots, reports } = await buildDerivedArtifacts({
     userId: input.authUserId,
     githubLogin: input.githubLogin,
@@ -487,11 +488,31 @@ async function refreshPriorityPortfolio(
   );
   const refreshed: RepoCatalog[] = [];
 
-  for (const target of targets) {
+  for (let start = 0; start < targets.length; start += REPO_BATCH_SIZE) {
+    const chunk = targets.slice(start, start + REPO_BATCH_SIZE);
+    // One request for the chunk. Whatever it does not answer cleanly goes through the per-repo requests below.
+    let batch: Array<RepoCatalog | null> = [];
     try {
-      refreshed.push(await gateway.getRepo(target.repoFullName));
+      batch = await gateway.getRepos(chunk.map((target: UserRepoStateRow) => target.repoFullName));
     } catch (error) {
-      console.error(`Failed to refresh ${target.repoFullName}`, error);
+      console.error(
+        `Batched refresh failed for ${chunk.length} repos; using per-repo requests:`,
+        error instanceof Error ? error.message : "unknown error"
+      );
+    }
+
+    for (const [index, target] of chunk.entries()) {
+      const repo = batch[index];
+      if (repo) {
+        refreshed.push(repo);
+        continue;
+      }
+
+      try {
+        refreshed.push(await gateway.getRepo(target.repoFullName));
+      } catch (error) {
+        console.error(`Failed to refresh ${target.repoFullName}`, error);
+      }
     }
   }
 
@@ -523,7 +544,7 @@ async function refreshPriorityPortfolio(
     lastSyncedAt: touchedAt,
   });
   const portfolio = await loadPortfolioData(ctx, connection.authUserId);
-  await hydrateReadmesForConnection({
+  const repositories = await hydrateReadmesForConnection({
     ctx,
     connection,
     repositories: portfolio.repositories,
@@ -534,6 +555,8 @@ async function refreshPriorityPortfolio(
     authUserId: connection.authUserId,
     githubLogin: connection.githubLogin,
     lastSyncedAt: new Date(touchedAt),
+    // Already loaded above; hydration returns the repos with the README fields it just stored.
+    portfolio: { ...portfolio, repositories },
   });
 
   return refreshed.length;
