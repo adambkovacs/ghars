@@ -38,6 +38,15 @@ export function buildSnapshotMap(snapshots: RepoSnapshotDaily[]) {
   return snapshotMap;
 }
 
+function countValues<T>(values: T[]) {
+  const counts = new Map<T, number>();
+  for (const value of values) {
+    counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+
+  return counts;
+}
+
 export function buildRuntimeRepoClusters(input: {
   repositories: RepoCatalog[];
   states: UserRepoState[];
@@ -131,9 +140,16 @@ export async function generatePortfolioReports(input: {
     states: input.states,
   });
 
+  const snapshotsByRepoId = buildSnapshotMap(input.snapshots);
+  // Reversed so the first state wins when a repo id repeats.
+  const stateByRepoId = new Map([...input.states].reverse().map((state) => [state.repoId, state]));
+  const languageCounts = countValues(input.repositories.map((repo) => repo.language));
+  // A repo counts once per topic, even if it lists the topic twice.
+  const topicCounts = countValues(input.repositories.flatMap((repo) => [...new Set(repo.topics)]));
+
   const momentumByRepoId = new Map(
     input.repositories.map((repo) => {
-      const history = buildSnapshotMap(input.snapshots).get(repo.id) ?? [];
+      const history = snapshotsByRepoId.get(repo.id) ?? [];
       const currentSnapshot =
         history[0] ??
         ({
@@ -147,7 +163,7 @@ export async function generatePortfolioReports(input: {
           lastReleaseAt: repo.lastReleaseAt,
         } satisfies RepoSnapshotDaily);
       const previousSnapshot = history[1] ?? null;
-      const state = input.states.find((candidate) => candidate.repoId === repo.id);
+      const state = stateByRepoId.get(repo.id);
 
       const score = computeMomentumScore({
         repo,
@@ -198,7 +214,7 @@ export async function generatePortfolioReports(input: {
           input.repositories
             .map((repo) => repo.language)
             .filter((language): language is string => Boolean(language))
-            .map((language) => [language, input.repositories.filter((repo) => repo.language === language).length])
+            .map((language) => [language, languageCounts.get(language) ?? 0])
         ).entries()]
           .map(([language, count]) => ({ language, count }))
           .sort((left, right) => right.count - left.count)
@@ -206,7 +222,7 @@ export async function generatePortfolioReports(input: {
         topTopics: [...new Map(
           input.repositories
             .flatMap((repo) => repo.topics)
-            .map((topic) => [topic, input.repositories.filter((repo) => repo.topics.includes(topic)).length])
+            .map((topic) => [topic, topicCounts.get(topic) ?? 0])
         ).entries()]
           .map(([topic, count]) => ({ topic, count }))
           .sort((left, right) => right.count - left.count)
@@ -240,17 +256,14 @@ export async function buildDerivedArtifacts(input: {
   });
 
   const allSnapshots = [...input.existingSnapshots];
+  const keyOf = (snapshot: RepoSnapshotDaily) => `${snapshot.repoId}|${snapshot.snapshotDate.getTime()}`;
+  // Reversed so the first row wins when a (repo, day) pair repeats.
+  const indexByKey = new Map(allSnapshots.map((snapshot, index) => [keyOf(snapshot), index] as const).reverse());
   for (const snapshot of snapshotsToSave) {
-    const index = allSnapshots.findIndex(
-      (candidate) =>
-        candidate.repoId === snapshot.repoId &&
-        candidate.snapshotDate.getTime() === snapshot.snapshotDate.getTime()
-    );
-    if (index >= 0) {
-      allSnapshots[index] = snapshot;
-    } else {
-      allSnapshots.push(snapshot);
-    }
+    const key = keyOf(snapshot);
+    const index = indexByKey.get(key) ?? allSnapshots.length;
+    indexByKey.set(key, index);
+    allSnapshots[index] = snapshot;
   }
 
   const reports = await generatePortfolioReports({
