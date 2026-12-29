@@ -716,6 +716,8 @@ async function persistDerivedArtifacts(input: {
   events: PortfolioEvent[];
   snapshotStore: SnapshotStore;
   reportStore: ReportSnapshotStore;
+  // Only a sync brings new GitHub numbers. A click or a note must not rewrite every repo's snapshot.
+  saveSnapshots: boolean;
 }) {
   const existingSnapshots = await input.snapshotStore.listLatest(input.repositories.map((repo) => repo.id));
   const { snapshots, reports } = await buildDerivedArtifacts({
@@ -729,7 +731,9 @@ async function persistDerivedArtifacts(input: {
     existingSnapshots,
   });
 
-  await input.snapshotStore.saveMany(snapshots);
+  if (input.saveSnapshots) {
+    await input.snapshotStore.saveMany(snapshots);
+  }
   for (const report of reports) {
     await input.reportStore.save(input.userId, report);
   }
@@ -1079,6 +1083,7 @@ function getTestRuntime(): PortfolioRuntime {
         events: await runtime.eventStore.listByUser(request.userId),
         snapshotStore: runtime.snapshotStore,
         reportStore: runtime.reportStore,
+        saveSnapshots: true,
       });
       await persistTestRuntimeState(runtime, request.userId);
       return result;
@@ -1123,6 +1128,7 @@ function getTestRuntime(): PortfolioRuntime {
         events: await runtime.eventStore.listByUser(request.userId),
         snapshotStore: runtime.snapshotStore,
         reportStore: runtime.reportStore,
+        saveSnapshots: false,
       });
       await persistTestRuntimeState(runtime, request.userId);
 
@@ -1166,6 +1172,7 @@ function getTestRuntime(): PortfolioRuntime {
         events: await runtime.eventStore.listByUser(request.userId),
         snapshotStore: runtime.snapshotStore,
         reportStore: runtime.reportStore,
+        saveSnapshots: false,
       });
       await persistTestRuntimeState(runtime, request.userId);
 
@@ -1335,20 +1342,12 @@ function getConvexRuntime(): PortfolioRuntime {
         events: await eventStore.listByUser(request.userId),
         snapshotStore,
         reportStore,
+        saveSnapshots: true,
       });
       return result;
     },
     async addNote(request) {
-      const existingPortfolio = await loadPortfolioData({
-        userId: request.userId,
-        repoCatalogStore,
-        userRepoStateStore,
-        userNoteStore,
-      });
-      const repoId =
-        existingPortfolio.repositories.find(
-          (repo) => repo.fullName.toLowerCase() === request.repoFullName.toLowerCase()
-        )?.id ?? request.repoFullName.toLowerCase();
+      const repoId = request.repoFullName.toLowerCase();
       const note = await createAddUserNoteService({
         noteStore: userNoteStore,
         stateStore: userRepoStateStore,
@@ -1377,20 +1376,12 @@ function getConvexRuntime(): PortfolioRuntime {
         events: await eventStore.listByUser(request.userId),
         snapshotStore,
         reportStore,
+        saveSnapshots: false,
       });
       return note;
     },
     async changeRepoState(request) {
-      const existingPortfolio = await loadPortfolioData({
-        userId: request.userId,
-        repoCatalogStore,
-        userRepoStateStore,
-        userNoteStore,
-      });
-      const repoId =
-        existingPortfolio.repositories.find(
-          (repo) => repo.fullName.toLowerCase() === request.repoFullName.toLowerCase()
-        )?.id ?? request.repoFullName.toLowerCase();
+      const repoId = request.repoFullName.toLowerCase();
       const state = await createChangeRepoStateService({
         stateStore: userRepoStateStore,
         eventStore,
@@ -1417,6 +1408,7 @@ function getConvexRuntime(): PortfolioRuntime {
         events: await eventStore.listByUser(request.userId),
         snapshotStore,
         reportStore,
+        saveSnapshots: false,
       });
       return state;
     },

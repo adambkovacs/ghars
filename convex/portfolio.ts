@@ -709,6 +709,7 @@ export const addNote = mutation({
 export const listRepoSnapshotsByFullNames = query({
   args: {
     fullNames: v.array(v.string()),
+    limitPerRepo: v.optional(v.number()),
   },
   returns: v.array(
     v.object({
@@ -737,9 +738,9 @@ export const listRepoSnapshotsByFullNames = query({
         repoId,
         items: await ctx.db
           .query("repoSnapshots")
-          .withIndex("by_repoId", (q) => q.eq("repoId", repoId))
+          .withIndex("by_repoId_capturedAt", (q) => q.eq("repoId", repoId))
           .order("desc")
-          .take(16),
+          .take(Math.min(args.limitPerRepo ?? 16, 16)),
       }))
     );
 
