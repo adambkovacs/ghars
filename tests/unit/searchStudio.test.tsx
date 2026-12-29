@@ -1,10 +1,19 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useInsertionEffect } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SearchStudio } from "@/components/search/search-studio";
 import type { RepoCatalog, UserRepoState } from "@/lib/domain/types";
 
+// Hoisted above the component import: after an in-app visit the router's popstate listener is the older one.
+const router = vi.hoisted(() => {
+  const state = { onPopState: () => {} };
+  window.addEventListener("popstate", () => state.onPopState());
+  return state;
+});
+
 vi.mock("@/app/repo/[owner]/[name]/actions", () => ({ changeRepoStateAction: vi.fn() }));
+vi.mock("next/link", () => ({ default: "a" })); // its idle prefetch updates state outside act
 
 const TOTAL = 50;
 const repositories = Array.from({ length: TOTAL }, (_, i) => ({
@@ -31,6 +40,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  router.onPopState = () => {};
   cardRenders.mockRestore();
   vi.unstubAllGlobals();
 });
@@ -88,19 +98,63 @@ describe("SearchStudio result window", { timeout: 30_000 }, () => {
     expect(cards()).toBe(40);
   });
 
-  it("keeps revealed cards on Back, but starts over on a fresh visit", () => {
-    window.history.pushState(null, "", "/search");
-    const first = render(studio());
-    fireEvent.click(showMore()!);
-    const revealed = cards();
-    first.unmount();
+  // Same order as the Next router: a link renders the new page and pushes its URL in that commit,
+  // Back changes the URL first and renders inside the popstate listener.
+  function Page({ path }: { path: string }) {
+    useInsertionEffect(() => {
+      if (window.location.pathname !== path) window.history.pushState({ key: `${Math.random()}` }, "", path);
+    }, [path]);
+    return path === "/search" ? studio() : null;
+  }
 
-    window.dispatchEvent(new PopStateEvent("popstate"));
-    const back = render(studio());
-    expect(cards()).toBe(revealed);
-    back.unmount();
+  const startAtDashboard = () => {
+    window.history.pushState({ key: "start" }, "", "/dashboard");
+    const { rerender } = render(<Page path="/dashboard" />);
+    router.onPopState = () => rerender(<Page path={window.location.pathname} />);
+    return {
+      visit: (path: string) => rerender(<Page path={path} />),
+      traverse: async (delta: number) => {
+        const popped = new Promise((resolve) => window.addEventListener("popstate", resolve, { once: true }));
+        window.history.go(delta);
+        await popped;
+      },
+    };
+  };
 
-    render(studio());
+  it("keeps revealed cards on Back after an in-app visit, but starts over on a fresh visit", async () => {
+    const { visit, traverse } = startAtDashboard();
+    visit("/search");
     expect(cards()).toBe(20);
+    fireEvent.click(showMore()!);
+
+    visit("/repo/o/repo30");
+    expect(cards()).toBe(0);
+    await traverse(-1);
+    expect(cards()).toBe(40);
+
+    await traverse(1);
+    await traverse(-1);
+    expect(cards()).toBe(40);
+
+    visit("/dashboard");
+    visit("/search");
+    expect(cards()).toBe(20);
+  });
+
+  it("remembers each visit's own depth where the browser identifies history entries", async () => {
+    vi.stubGlobal("navigation", { get currentEntry() { return window.history.state; } });
+    const { visit, traverse } = startAtDashboard();
+    visit("/search");
+    fireEvent.click(showMore()!);
+    visit("/repo/o/repo30");
+    visit("/search");
+    expect(cards()).toBe(20);
+    visit("/repo/o/repo1");
+
+    await traverse(-1);
+    expect(cards()).toBe(20);
+    await traverse(-1);
+    await traverse(-1);
+    expect(cards()).toBe(40);
   });
 });

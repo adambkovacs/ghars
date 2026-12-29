@@ -12,13 +12,16 @@ import { searchPortfolio } from "@/lib/services/searchPortfolio";
 
 const PAGE_SIZE = 20;
 
-// Outlives the component, so Back returns to a list still tall enough to restore the scroll position.
-let lastVisible = PAGE_SIZE;
-let returning = false;
-if (typeof window !== "undefined") {
-  window.addEventListener("popstate", () => {
-    returning = window.location.pathname === "/search";
-  });
+// Revealed count per history entry. Outlives the component, so Back returns to a list still tall enough to
+// restore the scroll position. Not in history.state: the Next router drops custom state on link clicks and refreshes.
+const revealed = new Map<string | null, number>();
+
+// Null unless the browser is already on /search: a link renders the page before its URL is pushed, so it starts fresh.
+// ponytail: browsers without the Navigation API share one slot, so only the latest visit's depth is kept there.
+function historyEntryKey() {
+  if (typeof window === "undefined" || window.location.pathname !== "/search") return null;
+  const { navigation } = window as Window & { navigation?: { currentEntry: { key: string } | null } };
+  return navigation?.currentEntry?.key ?? "";
 }
 
 type SearchStudioProps = {
@@ -42,7 +45,7 @@ export function SearchStudio({
   const [activeViewId, setActiveViewId] = useState("all");
   const [filters, setFilters] = useState<SearchFilters | undefined>(undefined);
 
-  const [visible, setVisible] = useState(() => (returning ? lastVisible : PAGE_SIZE));
+  const [visible, setVisible] = useState(() => revealed.get(historyEntryKey()) ?? PAGE_SIZE);
   const listRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
 
@@ -61,8 +64,8 @@ export function SearchStudio({
   const activeView = savedViews.find((view) => view.id === activeViewId) ?? null;
 
   useEffect(() => {
-    lastVisible = visible;
-    returning = false;
+    const key = historyEntryKey();
+    if (key !== null) revealed.set(key, visible);
   }, [visible]);
 
   // Re-observe after each batch: an observer only fires when intersection changes.
