@@ -19,6 +19,7 @@ import type {
 } from "@/lib/domain/types";
 import { demoRepositories, demoSnapshots, demoStates } from "@/lib/demo/portfolio";
 import { appEnv } from "@/lib/env/app-env";
+import { queryWithOlderShape } from "@/lib/server/portfolio/convexCompat";
 import type {
   Clock,
   GitHubGateway,
@@ -508,10 +509,20 @@ class ConvexUserRepoStateStore implements UserRepoStateStore {
   }
 
   async listByUser(userId: string, narrow: { repoFullNames?: string[]; limit?: number } = {}) {
-    const states = await this.client.query(api.portfolio.listUserRepoStates, {
-      authUserId: userId,
-      ...narrow,
-    });
+    const whole = () => this.client.query(api.portfolio.listUserRepoStates, { authUserId: userId });
+    const { repoFullNames, limit } = narrow;
+    const states =
+      repoFullNames === undefined && limit === undefined
+        ? await whole()
+        : await queryWithOlderShape(
+            () => this.client.query(api.portfolio.listUserRepoStates, { authUserId: userId, ...narrow }),
+            async () => {
+              const names = repoFullNames && new Set(repoFullNames.map((fullName) => fullName.toLowerCase()));
+              return (await whole())
+                .filter((state) => !names || names.has(state.repoFullName.toLowerCase()))
+                .slice(0, limit);
+            }
+          );
 
     return states.map((state) => ({
       userId,
@@ -553,10 +564,15 @@ class ConvexUserNoteStore implements UserNoteStore {
   }
 
   async listByUser(userId: string, repoFullName?: string) {
-    const notes = await this.client.query(api.portfolio.listUserNotes, {
-      authUserId: userId,
-      repoFullName,
-    });
+    const whole = () => this.client.query(api.portfolio.listUserNotes, { authUserId: userId });
+    const notes =
+      repoFullName === undefined
+        ? await whole()
+        : await queryWithOlderShape(
+            () => this.client.query(api.portfolio.listUserNotes, { authUserId: userId, repoFullName }),
+            async () =>
+              (await whole()).filter((note) => note.repoFullName.toLowerCase() === repoFullName.toLowerCase())
+          );
 
     return notes.map((note) => ({
       id: note.id,

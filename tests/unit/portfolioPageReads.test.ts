@@ -334,3 +334,46 @@ describe("reports page", () => {
     expect(await getPortfolioRuntime().getReportsModel(USER)).toMatchObject({ hasImport: true, reports: [] });
   });
 });
+
+describe("Convex functions deployed before the narrowing arguments existed", () => {
+  it.each([
+    ["a development deployment", "ArgumentValidationError: Object contains extra field `repoFullNames` that is not in the validator."],
+    ["a production deployment", "[Request ID: 0123456789abcdef] Server Error"],
+  ])("still show the same repo and reports pages on %s", async (_label, message) => {
+    seed([
+      { fullName: "OwnerName1/RepoName1", notes: 2, snapshots: 3, readme: true },
+      { fullName: "plain/lower", notes: 1, snapshots: 16 },
+      { fullName: "Someone/Else", user: OTHER, notes: 1, snapshots: 2 },
+    ]);
+    connect();
+    report("weekly", ["plain/lower", "ownername1/reponame1", "someone/else"]);
+    const names = ["OwnerName1/RepoName1", "ownername1/reponame1", "plain/lower", "Someone/Else", "missing/repo"];
+    const pages = async () => ({
+      repos: await Promise.all(names.map(repoPage)),
+      reports: await getPortfolioRuntime().getReportsModel(USER),
+    });
+    const expected = await pages();
+
+    // An older function rejects a call that carries an argument it does not declare.
+    const current = convex.run;
+    let rejected = 0;
+    convex.run = async (ref, args) => {
+      const sent = JSON.parse(JSON.stringify(args)) as Record<string, unknown>;
+      const added: Record<string, string[]> = {
+        "portfolio:listUserRepoStates": ["repoFullNames", "limit"],
+        "portfolio:listUserNotes": ["repoFullName"],
+      };
+      if (added[getFunctionName(ref as FunctionReference<"query">)]?.some((key) => key in sent)) {
+        rejected += 1;
+        throw new Error(message);
+      }
+      return await current(ref, args);
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    expect(await pages()).toEqual(expected);
+    expect(rejected).toBeGreaterThan(0);
+    expect(warn).toHaveBeenCalledTimes(rejected);
+    warn.mockRestore();
+  });
+});
