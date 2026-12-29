@@ -188,15 +188,16 @@ afterEach(() => {
   db.call = runFunction;
 });
 
-/** Runs `handle` in place of every call to one Convex function, and lists the arguments it was sent. */
-function intercept<Args>(name: string, handle?: (args: Args, call: number) => Promise<unknown> | undefined) {
+/** Lists the arguments of every call to one Convex function. `before` runs first and may throw. */
+function intercept<Args>(name: string, before?: (args: Args, call: number) => void) {
   const sent: Args[] = [];
   db.call = (ref, args) => {
     if (getFunctionName(ref as Parameters<typeof getFunctionName>[0]) !== name) {
       return runFunction(ref, args);
     }
     sent.push(structuredClone(args) as Args);
-    return handle?.(args as Args, sent.length) ?? runFunction(ref, args);
+    before?.(args as Args, sent.length);
+    return runFunction(ref, args);
   };
   return sent;
 }
