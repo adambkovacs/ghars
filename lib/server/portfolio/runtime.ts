@@ -19,7 +19,6 @@ import type {
 } from "@/lib/domain/types";
 import { demoRepositories, demoSnapshots, demoStates } from "@/lib/demo/portfolio";
 import { appEnv } from "@/lib/env/app-env";
-import { queryWithOlderShape } from "@/lib/server/portfolio/convexCompat";
 import type {
   Clock,
   GitHubGateway,
@@ -41,6 +40,7 @@ import {
   generateNeglectSignals,
 } from "@/lib/services";
 import { GitHubApiGateway } from "@/lib/adapters/github/githubApiGateway";
+import { queryWithOlderShape } from "@/lib/server/portfolio/convexCompat";
 import {
   buildDerivedArtifacts,
   buildRuntimeRepoClusters,
