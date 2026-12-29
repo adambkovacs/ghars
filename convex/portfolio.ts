@@ -1,5 +1,6 @@
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
+import type { Doc } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 
 const repoStateValidator = v.union(
@@ -58,6 +59,69 @@ const eventInputValidator = v.object({
   payload: v.optional(v.any()),
 });
 
+/** The smallest spelling of `lower` (any letter upper or lower case) that sorts after `key`. */
+function nextSpelling(lower: string, key: string) {
+  const upper = lower.replace(/[a-z]/g, (letter) => letter.toUpperCase());
+  let shared = 0;
+  while (shared < lower.length && (key[shared] === upper[shared] || key[shared] === lower[shared])) {
+    shared += 1;
+  }
+
+  for (let index = Math.min(shared, lower.length - 1); index >= 0; index -= 1) {
+    const letter = [upper[index], lower[index]].find((option) => option > (key[index] ?? ""));
+    if (letter) {
+      return key.slice(0, index) + letter + upper.slice(index + 1);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Every catalogue row with this name in any casing, oldest first. Names keep GitHub's casing while
+ * callers pass lowercase ids, so this hops through `by_fullName` from one possible spelling to the
+ * next, one document per hop, instead of reading the whole table. GitHub names are ASCII.
+ */
+async function findRepoSpellings(ctx: QueryCtx | MutationCtx, fullName: string) {
+  const lower = fullName.toLowerCase();
+  const matches = [];
+
+  for (let from = nextSpelling(lower, ""); from !== null; ) {
+    const start = from;
+    const repo = await ctx.db
+      .query("repoCatalog")
+      .withIndex("by_fullName", (q) => q.gte("fullName", start))
+      .first();
+    if (!repo) {
+      break;
+    }
+    if (repo.fullName.toLowerCase() === lower) {
+      matches.push(repo);
+    }
+    from = nextSpelling(lower, repo.fullName);
+  }
+
+  return matches.sort((left, right) => left._creationTime - right._creationTime);
+}
+
+// Up to this many names are looked up one by one. A longer list reads the catalogue once instead,
+// because separate lookups for every name could pass Convex's limit on index ranges.
+const MAX_SEPARATE_LOOKUPS = 16;
+
+/** `findRepoSpellings` for each distinct name, in the order given. */
+async function findRepoSpellingsByName(ctx: QueryCtx, fullNames: string[]) {
+  const names = [...new Set(fullNames.map((fullName) => fullName.toLowerCase()))];
+  if (names.length <= MAX_SEPARATE_LOOKUPS) {
+    return await Promise.all(names.map((name) => findRepoSpellings(ctx, name)));
+  }
+
+  const spellings = new Map<string, Doc<"repoCatalog">[]>(names.map((name) => [name, []]));
+  for (const repo of await ctx.db.query("repoCatalog").collect()) {
+    spellings.get(repo.fullName.toLowerCase())?.push(repo);
+  }
+  return [...spellings.values()];
+}
+
 async function findRepoByFullName(
   ctx: QueryCtx | MutationCtx,
   fullName: string
@@ -71,9 +135,7 @@ async function findRepoByFullName(
     return exact;
   }
 
-  const normalized = fullName.toLowerCase();
-  const allRepos = await ctx.db.query("repoCatalog").collect();
-  return allRepos.find((repo) => repo.fullName.toLowerCase() === normalized) ?? null;
+  return (await findRepoSpellings(ctx, fullName))[0] ?? null;
 }
 
 function serializeRepoCatalog(repo: {
@@ -120,9 +182,49 @@ function serializeRepoCatalog(repo: {
   };
 }
 
+/** The user's states in creation order: all of them, only those for `repoFullNames`, or the first `limit`. */
+async function findUserRepoStates(
+  ctx: QueryCtx,
+  args: { authUserId: string; repoFullNames?: string[]; limit?: number }
+) {
+  const { authUserId, repoFullNames, limit = Infinity } = args;
+  const states: Doc<"userRepoStates">[] = [];
+
+  if (repoFullNames) {
+    const repos = (await findRepoSpellingsByName(ctx, repoFullNames)).flat();
+    const found = await Promise.all(
+      repos.map((repo) =>
+        ctx.db
+          .query("userRepoStates")
+          .withIndex("by_authUserId_repoId", (q) => q.eq("authUserId", authUserId).eq("repoId", repo._id))
+          .collect()
+      )
+    );
+    states.push(...found.flat().sort((left, right) => left._creationTime - right._creationTime));
+    return states.slice(0, limit);
+  }
+
+  const all = ctx.db.query("userRepoStates").withIndex("by_authUserId", (q) => q.eq("authUserId", authUserId));
+  if (limit === Infinity) {
+    return await all.collect();
+  }
+  for await (const state of all) {
+    if (states.length >= limit) {
+      break;
+    }
+    // A state whose repo is gone is not listed, so it does not count.
+    if (await ctx.db.get(state.repoId)) {
+      states.push(state);
+    }
+  }
+  return states;
+}
+
 export const listUserRepoStates = query({
   args: {
     authUserId: v.string(),
+    repoFullNames: v.optional(v.array(v.string())),
+    limit: v.optional(v.number()),
   },
   returns: v.array(
     v.object({
@@ -136,10 +238,7 @@ export const listUserRepoStates = query({
     })
   ),
   handler: async (ctx, args) => {
-    const states = await ctx.db
-      .query("userRepoStates")
-      .withIndex("by_authUserId", (q) => q.eq("authUserId", args.authUserId))
-      .collect();
+    const states = await findUserRepoStates(ctx, args);
 
     const repoIds = [...new Set(states.map((state) => state.repoId))];
     const repos = await Promise.all(repoIds.map((repoId) => ctx.db.get(repoId)));
@@ -170,9 +269,30 @@ export const listUserRepoStates = query({
   },
 });
 
+async function findUserNotes(ctx: QueryCtx, authUserId: string, repoFullName?: string) {
+  if (repoFullName === undefined) {
+    return await ctx.db
+      .query("userNotes")
+      .withIndex("by_authUserId_repoId", (q) => q.eq("authUserId", authUserId))
+      .collect();
+  }
+
+  const repoIds = (await findRepoSpellings(ctx, repoFullName)).map((repo) => repo._id).sort();
+  const notes = await Promise.all(
+    repoIds.map((repoId) =>
+      ctx.db
+        .query("userNotes")
+        .withIndex("by_authUserId_repoId", (q) => q.eq("authUserId", authUserId).eq("repoId", repoId))
+        .collect()
+    )
+  );
+  return notes.flat();
+}
+
 export const listUserNotes = query({
   args: {
     authUserId: v.string(),
+    repoFullName: v.optional(v.string()),
   },
   returns: v.array(
     v.object({
@@ -184,10 +304,7 @@ export const listUserNotes = query({
     })
   ),
   handler: async (ctx, args) => {
-    const notes = await ctx.db
-      .query("userNotes")
-      .withIndex("by_authUserId_repoId", (q) => q.eq("authUserId", args.authUserId))
-      .collect();
+    const notes = await findUserNotes(ctx, args.authUserId, args.repoFullName);
 
     const repoIds = [...new Set(notes.map((note) => note.repoId))];
     const repos = await Promise.all(repoIds.map((repoId) => ctx.db.get(repoId)));
@@ -282,16 +399,8 @@ export const listReposByFullNames = query({
     })
   ),
   handler: async (ctx, args) => {
-    const uniqueFullNames = [...new Set(args.fullNames.map((fullName) => fullName.toLowerCase()))];
-    const repoCatalog = await ctx.db.query("repoCatalog").collect();
-    const repoByFullName = new Map(
-      repoCatalog.map((repo) => [repo.fullName.toLowerCase(), serializeRepoCatalog(repo)])
-    );
-
-    return uniqueFullNames.flatMap((fullName) => {
-      const repo = repoByFullName.get(fullName);
-      return repo ? [repo] : [];
-    });
+    const spellings = await findRepoSpellingsByName(ctx, args.fullNames);
+    return spellings.flatMap((repos) => repos.slice(-1).map(serializeRepoCatalog));
   },
 });
 
@@ -724,11 +833,7 @@ export const listRepoSnapshotsByFullNames = query({
     })
   ),
   handler: async (ctx, args) => {
-    const normalizedFullNames = [...new Set(args.fullNames.map((fullName) => fullName.toLowerCase()))];
-    const repoCatalog = await ctx.db.query("repoCatalog").collect();
-    const repos = normalizedFullNames
-      .map((fullName) => repoCatalog.find((repo) => repo.fullName.toLowerCase() === fullName) ?? null)
-      .filter((repo): repo is NonNullable<typeof repo> => Boolean(repo));
+    const repos = (await findRepoSpellingsByName(ctx, args.fullNames)).flatMap((spellings) => spellings.slice(0, 1));
     const repoIds = repos.map((repo) => repo._id);
     const fullNameByRepoId = new Map(repos.map((repo) => [repo._id, repo.fullName]));
 
