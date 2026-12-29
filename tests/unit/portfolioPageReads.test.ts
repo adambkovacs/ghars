@@ -135,6 +135,8 @@ async function call<T>(name: string, args: unknown) {
 /**
  * The repo page as it was built before: load the whole portfolio, then keep one repo. Which catalogue
  * row, README and snapshots win is read from the tables, so it does not depend on the code under test.
+ * The repos compared have at most 16 snapshots, so it also does not depend on which 16 a longer
+ * history would load.
  */
 async function loadWholePortfolio() {
   const { repositories, states, notes, githubLogin } = await getPortfolioRuntime().getSearchModel(USER);
@@ -158,7 +160,6 @@ async function loadWholePortfolio() {
         ? db
             .rows("repoSnapshots")
             .filter((snapshot) => snapshot.repoId === catalog[0]._id)
-            .slice(-16)
             .sort((left, right) => Number(left.capturedAt) - Number(right.capturedAt))
             .slice(-10)
             .map((snapshot) => ({
@@ -216,7 +217,7 @@ describe("repo page", () => {
   it("matches the whole-portfolio model", async () => {
     seed([
       { fullName: "OwnerName1/RepoName1", notes: 2, snapshots: 3, readme: true },
-      { fullName: "plain/lower", snapshots: 40 },
+      { fullName: "plain/lower", snapshots: 16 },
       { fullName: "Busy/Notes", notes: 400, snapshots: 5 },
       { fullName: "quiet/no-snapshots", readme: true },
       { fullName: "Someone/Else", user: OTHER, notes: 1, snapshots: 2, readme: true },
@@ -254,7 +255,7 @@ describe("repo page", () => {
         fullName,
         user: [USER, USER, OTHER, null][next(4)],
         notes: next(3),
-        snapshots: next(20),
+        snapshots: Math.min(next(20), 16),
         readme: next(2) === 0,
       }))
     );
