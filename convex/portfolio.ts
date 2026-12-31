@@ -1,5 +1,6 @@
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
+import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 
 const repoStateValidator = v.union(
@@ -58,22 +59,134 @@ const eventInputValidator = v.object({
   payload: v.optional(v.any()),
 });
 
-async function findRepoByFullName(
+/** The smallest spelling of `lower` (any letter upper or lower case) that sorts after `key`. */
+function nextSpelling(lower: string, key: string) {
+  const upper = lower.replace(/[a-z]/g, (letter) => letter.toUpperCase());
+  let shared = 0;
+  while (shared < lower.length && (key[shared] === upper[shared] || key[shared] === lower[shared])) {
+    shared += 1;
+  }
+
+  for (let index = Math.min(shared, lower.length - 1); index >= 0; index -= 1) {
+    const letter = [upper[index], lower[index]].find((option) => option > (key[index] ?? ""));
+    if (letter) {
+      return key.slice(0, index) + letter + upper.slice(index + 1);
+    }
+  }
+
+  return null;
+}
+
+const INDEX_RANGE_LIMIT = 4096;
+
+const MAX_INDEXED_READ_NAMES = 16;
+const SINGLE_ROW_HOPS = 64;
+const DENSE_PAGE_SIZE = 16;
+
+/**
+ * Follow the earliest possible spelling of any requested name through by_fullName.
+ * The index is case-sensitive and GitHub names are ASCII. Every hop advances the
+ * whole group past the last row read, even when several names share a prefix.
+ */
+async function indexedRepoSpellings(
   ctx: QueryCtx | MutationCtx,
-  fullName: string
+  names: string[],
+  rangesLeft: number
 ) {
-  const exact = await ctx.db
+  const matches = new Map<string, Doc<"repoCatalog">[]>(names.map((name) => [name, []]));
+  const next = new Map(names.map((name) => [name, nextSpelling(name, "")]));
+  let hops = 0;
+  for (;;) {
+    let start: string | null = null;
+    for (const candidate of next.values()) {
+      if (candidate !== null && (start === null || candidate < start)) {
+        start = candidate;
+      }
+    }
+    if (start === null) {
+      break;
+    }
+
+    const remaining = ctx.db
+      .query("repoCatalog")
+      .withIndex("by_fullName", (q) => q.gte("fullName", start));
+    // Sparse lookups need only the next row. On dense prefixes, small batches
+    // avoid thousands of single-row queries. Only the unread suffix can be scanned.
+    const size = hops++ < SINGLE_ROW_HOPS ? 1 : DENSE_PAGE_SIZE;
+    const rows = rangesLeft <= 1 ? await remaining.collect() : await remaining.take(size);
+    for (const row of rows) {
+      matches.get(row.fullName.toLowerCase())?.push(row);
+    }
+    if (rangesLeft <= 1 || rows.length < size) {
+      break;
+    }
+    rangesLeft -= 1;
+    const lastName = rows[rows.length - 1].fullName;
+    for (const [name, candidate] of next) {
+      if (candidate !== null && candidate <= lastName) {
+        next.set(name, nextSpelling(name, lastName));
+      }
+    }
+  }
+
+  for (const rows of matches.values()) {
+    rows.sort((left, right) => left._creationTime - right._creationTime);
+  }
+  return matches;
+}
+
+/** Every spelling, oldest first, in the order of the distinct requested names. */
+async function findRepoSpellingsByName(ctx: QueryCtx, fullNames: string[]) {
+  const names = [...new Set(fullNames.map((fullName) => fullName.toLowerCase()))];
+  if (names.length <= MAX_INDEXED_READ_NAMES) {
+    // Reserve room for user states and their catalogue rows, or the latest snapshots.
+    const matches = await indexedRepoSpellings(ctx, names, INDEX_RANGE_LIMIT - 2 * MAX_INDEXED_READ_NAMES);
+    return [...matches.values()];
+  }
+
+  // Large portfolio reads already fetch the whole catalogue once.
+  const matches = new Map<string, Doc<"repoCatalog">[]>(names.map((name) => [name, []]));
+  for (const repo of await ctx.db.query("repoCatalog").collect()) {
+    matches.get(repo.fullName.toLowerCase())?.push(repo);
+  }
+  return [...matches.values()];
+}
+
+async function findExactRepo(ctx: QueryCtx | MutationCtx, fullName: string) {
+  return await ctx.db
     .query("repoCatalog")
     .withIndex("by_fullName", (q) => q.eq("fullName", fullName))
     .unique();
+}
 
+async function findRepoByFullName(ctx: QueryCtx | MutationCtx, fullName: string) {
+  const exact = await findExactRepo(ctx, fullName);
   if (exact) {
     return exact;
   }
+  const lower = fullName.toLowerCase();
+  const matches = await indexedRepoSpellings(ctx, [lower], INDEX_RANGE_LIMIT - 2);
+  return matches.get(lower)?.[0] ?? null;
+}
 
-  const normalized = fullName.toLowerCase();
-  const allRepos = await ctx.db.query("repoCatalog").collect();
-  return allRepos.find((repo) => repo.fullName.toLowerCase() === normalized) ?? null;
+/** Resolve a write batch before touching dependent tables. Exact spelling wins, then the oldest row. */
+async function repoIdsForBatch(ctx: MutationCtx, fullNames: string[], dependentReads: number) {
+  const names = new Set(fullNames);
+  const exact = new Map<string, Id<"repoCatalog">>();
+  const missing = new Set<string>();
+  for (const name of names) {
+    const repo = await findExactRepo(ctx, name);
+    if (repo) {
+      exact.set(name, repo._id);
+    } else {
+      missing.add(name.toLowerCase());
+    }
+  }
+
+  // Reserve the lookups still needed for the dependent rows.
+  const remaining = INDEX_RANGE_LIMIT - names.size - dependentReads;
+  const matches = await indexedRepoSpellings(ctx, [...missing], remaining);
+  return (name: string) => exact.get(name) ?? matches.get(name.toLowerCase())?.[0]?._id;
 }
 
 function serializeRepoCatalog(repo: {
@@ -120,9 +233,49 @@ function serializeRepoCatalog(repo: {
   };
 }
 
+/** The user's states in creation order: all of them, only those for `repoFullNames`, or the first `limit`. */
+async function findUserRepoStates(
+  ctx: QueryCtx,
+  args: { authUserId: string; repoFullNames?: string[]; limit?: number }
+) {
+  const { authUserId, repoFullNames, limit = Infinity } = args;
+  const states: Doc<"userRepoStates">[] = [];
+
+  if (repoFullNames) {
+    const repos = (await findRepoSpellingsByName(ctx, repoFullNames)).flat();
+    const found = await Promise.all(
+      repos.map((repo) =>
+        ctx.db
+          .query("userRepoStates")
+          .withIndex("by_authUserId_repoId", (q) => q.eq("authUserId", authUserId).eq("repoId", repo._id))
+          .collect()
+      )
+    );
+    states.push(...found.flat().sort((left, right) => left._creationTime - right._creationTime));
+    return states.slice(0, limit);
+  }
+
+  const all = ctx.db.query("userRepoStates").withIndex("by_authUserId", (q) => q.eq("authUserId", authUserId));
+  if (limit === Infinity) {
+    return await all.collect();
+  }
+  for await (const state of all) {
+    if (states.length >= limit) {
+      break;
+    }
+    // A state whose repo is gone is not listed, so it does not count.
+    if (await ctx.db.get(state.repoId)) {
+      states.push(state);
+    }
+  }
+  return states;
+}
+
 export const listUserRepoStates = query({
   args: {
     authUserId: v.string(),
+    repoFullNames: v.optional(v.array(v.string())),
+    limit: v.optional(v.number()),
   },
   returns: v.array(
     v.object({
@@ -136,10 +289,7 @@ export const listUserRepoStates = query({
     })
   ),
   handler: async (ctx, args) => {
-    const states = await ctx.db
-      .query("userRepoStates")
-      .withIndex("by_authUserId", (q) => q.eq("authUserId", args.authUserId))
-      .collect();
+    const states = await findUserRepoStates(ctx, args);
 
     const repoIds = [...new Set(states.map((state) => state.repoId))];
     const repos = await Promise.all(repoIds.map((repoId) => ctx.db.get(repoId)));
@@ -170,9 +320,31 @@ export const listUserRepoStates = query({
   },
 });
 
+async function findUserNotes(ctx: QueryCtx, authUserId: string, repoFullName?: string) {
+  if (repoFullName === undefined) {
+    return await ctx.db
+      .query("userNotes")
+      .withIndex("by_authUserId_repoId", (q) => q.eq("authUserId", authUserId))
+      .collect();
+  }
+
+  const [spellings] = await findRepoSpellingsByName(ctx, [repoFullName]);
+  const repoIds = spellings.map((repo) => repo._id).sort();
+  const notes = await Promise.all(
+    repoIds.map((repoId) =>
+      ctx.db
+        .query("userNotes")
+        .withIndex("by_authUserId_repoId", (q) => q.eq("authUserId", authUserId).eq("repoId", repoId))
+        .collect()
+    )
+  );
+  return notes.flat();
+}
+
 export const listUserNotes = query({
   args: {
     authUserId: v.string(),
+    repoFullName: v.optional(v.string()),
   },
   returns: v.array(
     v.object({
@@ -184,10 +356,7 @@ export const listUserNotes = query({
     })
   ),
   handler: async (ctx, args) => {
-    const notes = await ctx.db
-      .query("userNotes")
-      .withIndex("by_authUserId_repoId", (q) => q.eq("authUserId", args.authUserId))
-      .collect();
+    const notes = await findUserNotes(ctx, args.authUserId, args.repoFullName);
 
     const repoIds = [...new Set(notes.map((note) => note.repoId))];
     const repos = await Promise.all(repoIds.map((repoId) => ctx.db.get(repoId)));
@@ -282,16 +451,8 @@ export const listReposByFullNames = query({
     })
   ),
   handler: async (ctx, args) => {
-    const uniqueFullNames = [...new Set(args.fullNames.map((fullName) => fullName.toLowerCase()))];
-    const repoCatalog = await ctx.db.query("repoCatalog").collect();
-    const repoByFullName = new Map(
-      repoCatalog.map((repo) => [repo.fullName.toLowerCase(), serializeRepoCatalog(repo)])
-    );
-
-    return uniqueFullNames.flatMap((fullName) => {
-      const repo = repoByFullName.get(fullName);
-      return repo ? [repo] : [];
-    });
+    const spellings = await findRepoSpellingsByName(ctx, args.fullNames);
+    return spellings.flatMap((repos) => repos.slice(-1).map(serializeRepoCatalog));
   },
 });
 
@@ -433,8 +594,13 @@ export const upsertRepoCatalogs = mutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
+    // A patch can read the catalogue row again by id.
+    const repoIdFor = await repoIdsForBatch(ctx, args.repos.map((repo) => repo.fullName), args.repos.length);
+    // A later entry in this batch can refer to a row just inserted with another spelling.
+    const inserted = new Map<string, Id<"repoCatalog">>();
     for (const repo of args.repos) {
-      const existing = await findRepoByFullName(ctx, repo.fullName);
+      const key = repo.fullName.toLowerCase();
+      const existingId = repoIdFor(repo.fullName) ?? inserted.get(key);
 
       const payload = {
         fullName: repo.fullName,
@@ -458,10 +624,10 @@ export const upsertRepoCatalogs = mutation({
         updatedAt: repo.updatedAt ?? Date.now(),
       };
 
-      if (existing) {
-        await ctx.db.patch(existing._id, payload);
+      if (existingId) {
+        await ctx.db.patch(existingId, payload);
       } else {
-        await ctx.db.insert("repoCatalog", payload);
+        inserted.set(key, await ctx.db.insert("repoCatalog", payload));
       }
     }
 
@@ -475,19 +641,22 @@ export const upsertRepoReadmes = mutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
+    const repoIdFor = await repoIdsForBatch(
+      ctx, args.readmes.map((readme) => readme.repoFullName), args.readmes.length
+    );
     for (const readme of args.readmes) {
-      const repo = await findRepoByFullName(ctx, readme.repoFullName);
-      if (!repo) {
+      const repoId = repoIdFor(readme.repoFullName);
+      if (!repoId) {
         continue;
       }
 
       const existing = await ctx.db
         .query("repoReadmes")
-        .withIndex("by_repoId", (q) => q.eq("repoId", repo._id))
+        .withIndex("by_repoId", (q) => q.eq("repoId", repoId))
         .unique();
 
       const payload = {
-        repoId: repo._id,
+        repoId,
         content: readme.content,
         fetchedAt: readme.fetchedAt,
         updatedAt: Date.now(),
@@ -512,17 +681,20 @@ export const upsertStarEdges = mutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
+    const repoIdFor = await repoIdsForBatch(
+      ctx, args.edges.map((edge) => edge.fullName), args.edges.length
+    );
     for (const edge of args.edges) {
-      const repo = await findRepoByFullName(ctx, edge.fullName);
+      const repoId = repoIdFor(edge.fullName);
 
-      if (!repo) {
+      if (!repoId) {
         continue;
       }
 
       const existing = await ctx.db
         .query("userRepoStates")
         .withIndex("by_authUserId_repoId", (q) =>
-          q.eq("authUserId", args.authUserId).eq("repoId", repo._id)
+          q.eq("authUserId", args.authUserId).eq("repoId", repoId)
         )
         .unique();
 
@@ -540,7 +712,7 @@ export const upsertStarEdges = mutation({
 
       await ctx.db.insert("userRepoStates", {
         authUserId: args.authUserId,
-        repoId: repo._id,
+        repoId,
         state: "saved",
         starredAt: edge.starredAt,
         lastViewedAt: undefined,
@@ -564,12 +736,12 @@ export const appendPortfolioEvents = mutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
+    const names = args.events.flatMap((event) => event.repoFullName ? [event.repoFullName] : []);
+    const repoIdFor = await repoIdsForBatch(ctx, names, 0);
     for (const event of args.events) {
-      const repo = event.repoFullName ? await findRepoByFullName(ctx, event.repoFullName) : null;
-
       await ctx.db.insert("portfolioEvents", {
         authUserId: args.authUserId,
-        repoId: repo?._id,
+        repoId: event.repoFullName ? repoIdFor(event.repoFullName) : undefined,
         type: event.type,
         metadata: event.payload,
         createdAt: event.occurredAt,
@@ -724,11 +896,7 @@ export const listRepoSnapshotsByFullNames = query({
     })
   ),
   handler: async (ctx, args) => {
-    const normalizedFullNames = [...new Set(args.fullNames.map((fullName) => fullName.toLowerCase()))];
-    const repoCatalog = await ctx.db.query("repoCatalog").collect();
-    const repos = normalizedFullNames
-      .map((fullName) => repoCatalog.find((repo) => repo.fullName.toLowerCase() === fullName) ?? null)
-      .filter((repo): repo is NonNullable<typeof repo> => Boolean(repo));
+    const repos = (await findRepoSpellingsByName(ctx, args.fullNames)).flatMap((spellings) => spellings.slice(0, 1));
     const repoIds = repos.map((repo) => repo._id);
     const fullNameByRepoId = new Map(repos.map((repo) => [repo._id, repo.fullName]));
 
@@ -782,21 +950,24 @@ export const saveRepoSnapshots = mutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
+    const repoIdFor = await repoIdsForBatch(
+      ctx, args.snapshots.map((snapshot) => snapshot.repoFullName), args.snapshots.length
+    );
     for (const snapshot of args.snapshots) {
-      const repo = await findRepoByFullName(ctx, snapshot.repoFullName);
-      if (!repo) {
+      const repoId = repoIdFor(snapshot.repoFullName);
+      if (!repoId) {
         continue;
       }
 
       const existing = await ctx.db
         .query("repoSnapshots")
         .withIndex("by_repoId_capturedAt", (q) =>
-          q.eq("repoId", repo._id).eq("capturedAt", snapshot.capturedAt)
+          q.eq("repoId", repoId).eq("capturedAt", snapshot.capturedAt)
         )
         .unique();
 
       const payload = {
-        repoId: repo._id,
+        repoId,
         capturedAt: snapshot.capturedAt,
         stars: snapshot.stars,
         forks: snapshot.forks,

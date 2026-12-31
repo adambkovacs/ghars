@@ -40,6 +40,7 @@ import {
   generateNeglectSignals,
 } from "@/lib/services";
 import { GitHubApiGateway } from "@/lib/adapters/github/githubApiGateway";
+import { queryWithOlderShape } from "@/lib/server/portfolio/convexCompat";
 import {
   buildDerivedArtifacts,
   buildRuntimeRepoClusters,
@@ -507,10 +508,21 @@ class ConvexUserRepoStateStore implements UserRepoStateStore {
     return states.find((state) => state.repoId === repoId) ?? null;
   }
 
-  async listByUser(userId: string) {
-    const states = await this.client.query(api.portfolio.listUserRepoStates, {
-      authUserId: userId,
-    });
+  async listByUser(userId: string, narrow: { repoFullNames?: string[]; limit?: number } = {}) {
+    const whole = () => this.client.query(api.portfolio.listUserRepoStates, { authUserId: userId });
+    const { repoFullNames, limit } = narrow;
+    const states =
+      repoFullNames === undefined && limit === undefined
+        ? await whole()
+        : await queryWithOlderShape(
+            () => this.client.query(api.portfolio.listUserRepoStates, { authUserId: userId, ...narrow }),
+            async () => {
+              const names = repoFullNames && new Set(repoFullNames.map((fullName) => fullName.toLowerCase()));
+              return (await whole())
+                .filter((state) => !names || names.has(state.repoFullName.toLowerCase()))
+                .slice(0, limit);
+            }
+          );
 
     return states.map((state) => ({
       userId,
@@ -551,10 +563,16 @@ class ConvexUserNoteStore implements UserNoteStore {
     });
   }
 
-  async listByUser(userId: string) {
-    const notes = await this.client.query(api.portfolio.listUserNotes, {
-      authUserId: userId,
-    });
+  async listByUser(userId: string, repoFullName?: string) {
+    const whole = () => this.client.query(api.portfolio.listUserNotes, { authUserId: userId });
+    const notes =
+      repoFullName === undefined
+        ? await whole()
+        : await queryWithOlderShape(
+            () => this.client.query(api.portfolio.listUserNotes, { authUserId: userId, repoFullName }),
+            async () =>
+              (await whole()).filter((note) => note.repoFullName.toLowerCase() === repoFullName.toLowerCase())
+          );
 
     return notes.map((note) => ({
       id: note.id,
@@ -567,8 +585,7 @@ class ConvexUserNoteStore implements UserNoteStore {
   }
 
   async listByRepo(userId: string, repoId: string) {
-    const notes = await this.listByUser(userId);
-    return notes.filter((note) => note.repoId === repoId);
+    return await this.listByUser(userId, repoId);
   }
 }
 
@@ -1288,6 +1305,10 @@ function getConvexRuntime(): PortfolioRuntime {
     });
   }
 
+  async function hasImport(userId: string) {
+    return (await userRepoStateStore.listByUser(userId, { limit: 1 })).length > 0;
+  }
+
   return {
     async importPortfolio(request) {
       const github = new GitHubApiGateway(request.accessToken);
@@ -1454,12 +1475,10 @@ function getConvexRuntime(): PortfolioRuntime {
       });
     },
     async getRepoDetailModel(userId, owner, name) {
-      const { repositories, states, notes } = await loadPortfolioData({
-        userId,
-        repoCatalogStore,
-        userRepoStateStore,
-        userNoteStore,
-      });
+      const repoId = `${owner}/${name}`.toLowerCase();
+      const states = await userRepoStateStore.listByUser(userId, { repoFullNames: [repoId] });
+      const repositories = await repoCatalogStore.listByIds(states.map((state) => state.repoId));
+      const notes = await userNoteStore.listByRepo(userId, repoId);
       const connection = await loadConnection(userId);
       const connectionWithAccessToken = await loadConnectionWithAccessToken(userId);
       const snapshots = await snapshotStore.listLatest(states.map((state) => state.repoId));
@@ -1476,7 +1495,7 @@ function getConvexRuntime(): PortfolioRuntime {
         ? repositories.map((repo) => (repo.id === enrichedRepo.id ? enrichedRepo : repo))
         : repositories;
 
-      return buildRepoDetailModel({
+      const model = await buildRepoDetailModel({
         owner,
         name,
         repositories: nextRepositories,
@@ -1486,6 +1505,8 @@ function getConvexRuntime(): PortfolioRuntime {
         readmeStore: repoReadmeStore,
         githubLogin: connection?.githubLogin ?? null,
       });
+
+      return { ...model, hasImport: model.hasImport || (await hasImport(userId)) };
     },
     async getAnalyticsModel(userId) {
       const { repositories, states, notes } = await loadPortfolioData({
@@ -1508,21 +1529,19 @@ function getConvexRuntime(): PortfolioRuntime {
       });
     },
     async getReportsModel(userId) {
-      const { repositories, states } = await loadPortfolioData({
-        userId,
-        repoCatalogStore,
-        userRepoStateStore,
-        userNoteStore,
-      });
       const connection = await loadConnection(userId);
       const reports = await reportStore.listByUser(userId);
+      const states = await userRepoStateStore.listByUser(userId, {
+        repoFullNames: reports.flatMap((report) => report.sections.flatMap((section) => section.evidenceRepoIds)),
+      });
+      const repositories = await repoCatalogStore.listByIds(states.map((state) => state.repoId));
 
       return buildReportsModel({
         repositories,
         reports,
         githubLogin: connection?.githubLogin ?? null,
         lastSyncedAt: connection?.lastSyncedAt ? new Date(connection.lastSyncedAt) : null,
-        hasImport: states.length > 0,
+        hasImport: states.length > 0 || (await hasImport(userId)),
       });
     },
   };
